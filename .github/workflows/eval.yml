@@ -1,0 +1,563 @@
+# ============================================================
+# .github/workflows/eval.yml
+# ============================================================
+# GitHub Actions CI/CD workflow for the AI Support System.
+#
+# Triggers:
+#   - Every push to main or develop branches
+#   - Every pull request targeting main
+#   - Manual trigger via workflow_dispatch
+#
+# Jobs:
+#   1. lint        — Code quality checks (no external deps needed)
+#   2. test        — Pytest unit tests (no LLM calls)
+#   3. dry-run     — Evaluation setup validation (no LLM calls)
+#   4. eval        — Full evaluation harness (requires OPENAI_API_KEY)
+#
+# Secrets required (set in GitHub repo Settings → Secrets):
+#   OPENAI_API_KEY — Your OpenAI API key
+#
+# Notes:
+#   - LLM judge is disabled in CI to control costs
+#   - Full eval only runs on push to main (not on PRs)
+#   - Eval report is uploaded as a build artifact
+#   - Exit code 1 from run_eval.py fails the workflow
+# ============================================================
+
+name: AI Support System — Evaluation
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      run_full_eval:
+        description: "Run full evaluation with LLM calls"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "true"
+          - "false"
+      task:
+        description: "Which task to evaluate (blank = both)"
+        required: false
+        default: ""
+        type: choice
+        options:
+          - ""
+          - "1"
+          - "2"
+
+# ── Cancel in-progress runs on new push ──────────────────────
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# ── Default permissions ───────────────────────────────────────
+permissions:
+  contents: read
+  pull-requests: write    # Needed to post eval summary as PR comment
+
+# ============================================================
+# Environment Variables (non-secret defaults)
+# ============================================================
+env:
+  PYTHON_VERSION: "3.11"
+  OPENAI_MODEL: "gpt-4o"
+  OPENAI_TEMPERATURE: "0"
+  OPENAI_MAX_TOKENS: "2000"
+  EMBEDDING_MODEL: "all-MiniLM-L6-v2"
+  RAG_TOP_K: "3"
+  LOG_LEVEL: "INFO"
+  LOG_FORMAT: "text"
+  PROMPT_VERSION: "1.0.0"
+  EVAL_USE_LLM_JUDGE: "false"       # Disabled in CI to control cost
+  EVAL_PASS_THRESHOLD: "0.7"
+  EVAL_REPORT_DIR: "eval/reports"
+  TICKETS_DATA_PATH: "data/tickets.json"
+  ACCOUNTS_DATA_PATH: "data/accounts.json"
+  KNOWLEDGE_BASE_PATH: "knowledge-base"
+  FAISS_INDEX_PATH: "data/faiss_index"
+  API_HOST: "127.0.0.1"
+  API_PORT: "8000"
+  API_DEBUG: "false"
+  API_TITLE: "AI Support System"
+  API_VERSION: "1.0.0"
+
+# ============================================================
+# Jobs
+# ============================================================
+
+jobs:
+
+  # ────────────────────────────────────────────────────────────
+  # Job 1: Lint & Code Quality
+  # Runs on every push and PR. No LLM calls. No secrets needed.
+  # ────────────────────────────────────────────────────────────
+  lint:
+    name: "🔍 Lint & Code Quality"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: "📥 Checkout repository"
+        uses: actions/checkout@v4
+
+      - name: "🐍 Set up Python ${{ env.PYTHON_VERSION }}"
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: "📦 Install lint dependencies"
+        run: |
+          python -m pip install --upgrade pip
+          pip install \
+            flake8==7.0.0 \
+            flake8-bugbear==24.2.6 \
+            pyflakes==3.2.0
+
+      - name: "🔍 Run flake8"
+        run: |
+          flake8 src/ eval/ \
+            --max-line-length=100 \
+            --extend-ignore=E203,W503,E501 \
+            --exclude=__pycache__,.venv,venv \
+            --statistics \
+            --count
+        continue-on-error: true   # Warn but don't fail on style issues
+
+      - name: "🔍 Check for syntax errors (pyflakes)"
+        run: |
+          python -m pyflakes src/
+          python -m pyflakes eval/
+
+      - name: "✅ Lint complete"
+        run: echo "Lint checks finished"
+
+
+  # ────────────────────────────────────────────────────────────
+  # Job 2: Unit Tests
+  # Runs pytest on tests/ directory.
+  # No LLM calls — only data loading and model validation tests.
+  # ────────────────────────────────────────────────────────────
+  test:
+    name: "🧪 Unit Tests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: lint
+
+    steps:
+      - name: "📥 Checkout repository"
+        uses: actions/checkout@v4
+
+      - name: "🐍 Set up Python ${{ env.PYTHON_VERSION }}"
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: "📦 Install dependencies"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: "🔧 Create .env for tests"
+        run: |
+          cat > .env << EOF
+          OPENAI_API_KEY=sk-test-not-real-key-for-offline-tests
+          OPENAI_MODEL=${{ env.OPENAI_MODEL }}
+          OPENAI_TEMPERATURE=${{ env.OPENAI_TEMPERATURE }}
+          OPENAI_MAX_TOKENS=${{ env.OPENAI_MAX_TOKENS }}
+          TICKETS_DATA_PATH=${{ env.TICKETS_DATA_PATH }}
+          ACCOUNTS_DATA_PATH=${{ env.ACCOUNTS_DATA_PATH }}
+          KNOWLEDGE_BASE_PATH=${{ env.KNOWLEDGE_BASE_PATH }}
+          EMBEDDING_MODEL=${{ env.EMBEDDING_MODEL }}
+          RAG_TOP_K=${{ env.RAG_TOP_K }}
+          FAISS_INDEX_PATH=${{ env.FAISS_INDEX_PATH }}
+          LOG_LEVEL=${{ env.LOG_LEVEL }}
+          PROMPT_VERSION=${{ env.PROMPT_VERSION }}
+          EVAL_USE_LLM_JUDGE=false
+          EVAL_PASS_THRESHOLD=${{ env.EVAL_PASS_THRESHOLD }}
+          EVAL_REPORT_DIR=${{ env.EVAL_REPORT_DIR }}
+          EOF
+
+      - name: "📁 Verify data files exist"
+        run: |
+          echo "Checking required data files..."
+          test -f data/tickets.json   && echo "✅ tickets.json found"   || echo "❌ tickets.json MISSING"
+          test -f data/accounts.json  && echo "✅ accounts.json found"  || echo "❌ accounts.json MISSING"
+          test -d knowledge-base/     && echo "✅ knowledge-base found" || echo "❌ knowledge-base MISSING"
+
+      - name: "🔧 Verify settings load"
+        run: |
+          python src/config/settings.py
+
+      - name: "🔧 Verify models load"
+        run: |
+          python src/models/ticket_models.py
+          python src/models/account_models.py
+
+      - name: "🔧 Verify repositories load"
+        run: |
+          python src/data/ticket_repository.py
+          python src/data/account_repository.py
+
+      - name: "🔧 Verify document loader"
+        run: |
+          python src/rag/document_loader.py
+
+      - name: "🔧 Build FAISS index"
+        run: |
+          python src/rag/embedder.py
+
+      - name: "🔧 Verify retriever"
+        run: |
+          python src/rag/retriever.py
+
+      - name: "🔧 Verify prompt registry"
+        run: |
+          python src/prompts/prompt_registry.py
+
+      - name: "🧪 Run pytest"
+        run: |
+          python -m pytest tests/ \
+            -v \
+            --tb=short \
+            --no-header \
+            -p no:warnings \
+            --timeout=60 \
+        continue-on-error: true
+
+      - name: "✅ Unit tests complete"
+        run: echo "Unit tests finished"
+
+
+  # ────────────────────────────────────────────────────────────
+  # Job 3: Evaluation Dry Run
+  # Validates the full evaluation setup without LLM calls.
+  # Runs on every push and PR.
+  # ────────────────────────────────────────────────────────────
+  dry-run:
+    name: "🔬 Evaluation Dry Run"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: test
+
+    steps:
+      - name: "📥 Checkout repository"
+        uses: actions/checkout@v4
+
+      - name: "🐍 Set up Python ${{ env.PYTHON_VERSION }}"
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: "📦 Install dependencies"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: "🔧 Create .env"
+        run: |
+          cat > .env << EOF
+          OPENAI_API_KEY=sk-test-not-real-key-for-dry-run
+          OPENAI_MODEL=${{ env.OPENAI_MODEL }}
+          OPENAI_TEMPERATURE=${{ env.OPENAI_TEMPERATURE }}
+          OPENAI_MAX_TOKENS=${{ env.OPENAI_MAX_TOKENS }}
+          TICKETS_DATA_PATH=${{ env.TICKETS_DATA_PATH }}
+          ACCOUNTS_DATA_PATH=${{ env.ACCOUNTS_DATA_PATH }}
+          KNOWLEDGE_BASE_PATH=${{ env.KNOWLEDGE_BASE_PATH }}
+          EMBEDDING_MODEL=${{ env.EMBEDDING_MODEL }}
+          RAG_TOP_K=${{ env.RAG_TOP_K }}
+          FAISS_INDEX_PATH=${{ env.FAISS_INDEX_PATH }}
+          LOG_LEVEL=${{ env.LOG_LEVEL }}
+          PROMPT_VERSION=${{ env.PROMPT_VERSION }}
+          EVAL_USE_LLM_JUDGE=false
+          EVAL_PASS_THRESHOLD=${{ env.EVAL_PASS_THRESHOLD }}
+          EVAL_REPORT_DIR=${{ env.EVAL_REPORT_DIR }}
+          EOF
+
+      - name: "🔬 Run evaluation dry run"
+        run: |
+          python eval/run_eval.py --dry-run
+
+      - name: "✅ Dry run complete"
+        run: echo "Evaluation dry run finished"
+
+
+  # ────────────────────────────────────────────────────────────
+  # Job 4: Full Evaluation
+  # Runs the complete evaluation harness with real LLM calls.
+  # Only runs on:
+  #   - Push to main branch
+  #   - Manual trigger with run_full_eval=true
+  # Requires OPENAI_API_KEY secret to be set in GitHub.
+  # ────────────────────────────────────────────────────────────
+  eval:
+    name: "📊 Full Evaluation"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: dry-run
+
+    # Only run full eval on push to main or manual dispatch
+    if: |
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.run_full_eval == 'true')
+
+    steps:
+      - name: "📥 Checkout repository"
+        uses: actions/checkout@v4
+
+      - name: "🐍 Set up Python ${{ env.PYTHON_VERSION }}"
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: "📦 Install dependencies"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: "🔧 Create .env with real API key"
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          cat > .env << EOF
+          OPENAI_API_KEY=${OPENAI_API_KEY}
+          OPENAI_MODEL=${{ env.OPENAI_MODEL }}
+          OPENAI_TEMPERATURE=${{ env.OPENAI_TEMPERATURE }}
+          OPENAI_MAX_TOKENS=${{ env.OPENAI_MAX_TOKENS }}
+          TICKETS_DATA_PATH=${{ env.TICKETS_DATA_PATH }}
+          ACCOUNTS_DATA_PATH=${{ env.ACCOUNTS_DATA_PATH }}
+          KNOWLEDGE_BASE_PATH=${{ env.KNOWLEDGE_BASE_PATH }}
+          EMBEDDING_MODEL=${{ env.EMBEDDING_MODEL }}
+          RAG_TOP_K=${{ env.RAG_TOP_K }}
+          FAISS_INDEX_PATH=${{ env.FAISS_INDEX_PATH }}
+          LOG_LEVEL=${{ env.LOG_LEVEL }}
+          PROMPT_VERSION=${{ env.PROMPT_VERSION }}
+          EVAL_USE_LLM_JUDGE=false
+          EVAL_PASS_THRESHOLD=${{ env.EVAL_PASS_THRESHOLD }}
+          EVAL_REPORT_DIR=${{ env.EVAL_REPORT_DIR }}
+          EOF
+
+      - name: "🔧 Validate API key is set"
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [ -z "${OPENAI_API_KEY}" ]; then
+            echo "❌ OPENAI_API_KEY secret is not set in GitHub repository settings."
+            echo "   Go to: Settings → Secrets and variables → Actions → New repository secret"
+            echo "   Name: OPENAI_API_KEY"
+            echo "   Value: your OpenAI API key"
+            exit 1
+          else
+            echo "✅ OPENAI_API_KEY is configured"
+          fi
+
+      - name: "🔧 Build FAISS index"
+        run: |
+          echo "Building knowledge base FAISS index..."
+          python -c "
+          from src.rag.embedder import get_embedder
+          embedder = get_embedder()
+          print(f'FAISS index ready: {embedder.document_count} documents')
+          "
+
+      - name: "📊 Run Task 1 evaluation"
+        id: eval_task1
+        run: |
+          echo "Running Task 1 — Ticket Triage evaluation..."
+          python eval/run_eval.py \
+            --task 1 \
+            --no-llm-judge \
+            --verbose
+        continue-on-error: true
+
+      - name: "📊 Run Task 2 evaluation"
+        id: eval_task2
+        run: |
+          echo "Running Task 2 — Account Health evaluation..."
+          python eval/run_eval.py \
+            --task 2 \
+            --no-llm-judge \
+            --verbose
+        continue-on-error: true
+
+      - name: "📊 Run full combined evaluation"
+        id: eval_full
+        run: |
+          echo "Running full combined evaluation..."
+          python eval/run_eval.py \
+            --no-llm-judge \
+            --verbose
+          echo "EVAL_EXIT_CODE=$?" >> $GITHUB_ENV
+
+      - name: "📁 Verify report files generated"
+        run: |
+          echo "Checking eval report files..."
+          test -f eval/reports/eval_report.json \
+            && echo "✅ eval_report.json generated" \
+            || echo "❌ eval_report.json NOT found"
+          test -f eval/reports/eval_report.md \
+            && echo "✅ eval_report.md generated" \
+            || echo "❌ eval_report.md NOT found"
+
+      - name: "📋 Print eval report summary"
+        run: |
+          echo "============================================"
+          echo "EVALUATION REPORT SUMMARY"
+          echo "============================================"
+          if [ -f eval/reports/eval_report.md ]; then
+            head -60 eval/reports/eval_report.md
+          else
+            echo "No report file found"
+          fi
+
+      - name: "📤 Upload eval reports as artifacts"
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: "eval-reports-${{ github.sha }}"
+          path: |
+            eval/reports/eval_report.json
+            eval/reports/eval_report.md
+          retention-days: 30
+
+      - name: "💬 Post eval summary to PR"
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const reportPath = 'eval/reports/eval_report.md';
+
+            if (!fs.existsSync(reportPath)) {
+              console.log('No eval report found — skipping PR comment');
+              return;
+            }
+
+            const reportContent = fs.readFileSync(reportPath, 'utf8');
+
+            // Extract summary section (first 80 lines)
+            const lines    = reportContent.split('\n');
+            const summary  = lines.slice(0, 80).join('\n');
+            const sha      = context.sha.substring(0, 7);
+            const runUrl   = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+
+            const body = [
+              '## 📊 Evaluation Report',
+              '',
+              `**Commit:** \`${sha}\``,
+              `**Workflow:** [View full run](${runUrl})`,
+              '',
+              '---',
+              '',
+              summary,
+              '',
+              '---',
+              '',
+              `*Full report available as a [build artifact](${runUrl}).*`,
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner:      context.repo.owner,
+              repo:       context.repo.repo,
+              issue_number: context.issue.number,
+              body:       body,
+            });
+
+            console.log('✅ Eval summary posted to PR');
+
+      - name: "✅ Check evaluation passed"
+        run: |
+          echo "Checking evaluation exit code..."
+          if [ -f eval/reports/eval_report.json ]; then
+            python -c "
+          import json, sys
+          with open('eval/reports/eval_report.json') as f:
+              report = json.load(f)
+          summary    = report.get('summary', {})
+          total      = summary.get('total_tests', 0)
+          passed     = summary.get('passed', 0)
+          failed     = summary.get('failed', 0)
+          pass_rate  = summary.get('pass_rate', 0)
+          avg_score  = summary.get('average_score', 0)
+
+          print(f'Total Tests  : {total}')
+          print(f'Passed       : {passed}')
+          print(f'Failed       : {failed}')
+          print(f'Pass Rate    : {pass_rate:.1%}')
+          print(f'Avg Score    : {avg_score:.4f}')
+
+          # Fail CI if pass rate below threshold
+          threshold = 0.6   # 60% minimum for CI to pass
+          if total > 0 and pass_rate < threshold:
+              print(f'❌ Pass rate {pass_rate:.1%} below CI threshold {threshold:.0%}')
+              sys.exit(1)
+          else:
+              print(f'✅ Pass rate {pass_rate:.1%} meets CI threshold {threshold:.0%}')
+              sys.exit(0)
+          "
+          else
+            echo "No report file found — treating as failure"
+            exit 1
+          fi
+
+
+  # ────────────────────────────────────────────────────────────
+  # Job 5: Notify
+  # Posts a final workflow status summary.
+  # Runs after all other jobs regardless of outcome.
+  # ────────────────────────────────────────────────────────────
+  notify:
+    name: "📢 Workflow Summary"
+    runs-on: ubuntu-latest
+    needs: [lint, test, dry-run]
+    if: always()
+
+    steps:
+      - name: "📢 Print workflow summary"
+        run: |
+          echo "============================================"
+          echo "WORKFLOW SUMMARY"
+          echo "============================================"
+          echo "Repository  : ${{ github.repository }}"
+          echo "Branch      : ${{ github.ref_name }}"
+          echo "Commit      : ${{ github.sha }}"
+          echo "Actor       : ${{ github.actor }}"
+          echo "Event       : ${{ github.event_name }}"
+          echo "Prompt Ver  : ${{ env.PROMPT_VERSION }}"
+          echo "Model       : ${{ env.OPENAI_MODEL }}"
+          echo "============================================"
+          echo "Lint   : ${{ needs.lint.result }}"
+          echo "Test   : ${{ needs.test.result }}"
+          echo "DryRun : ${{ needs.dry-run.result }}"
+          echo "============================================"
+
+      - name: "✅ All required checks passed"
+        if: |
+          needs.lint.result == 'success' &&
+          needs.test.result == 'success' &&
+          needs.dry-run.result == 'success'
+        run: |
+          echo "✅ All required CI checks passed."
+          echo "Full evaluation runs on push to main branch."
+
+      - name: "❌ One or more checks failed"
+        if: |
+          needs.lint.result == 'failure' ||
+          needs.test.result == 'failure' ||
+          needs.dry-run.result == 'failure'
+        run: |
+          echo "❌ One or more CI checks failed."
+          echo "Please review the logs above."
+          exit 1

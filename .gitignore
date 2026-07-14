@@ -1,0 +1,31 @@
+# Environment secrets — NEVER commit
+.env
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Virtual environment
+venv/
+env/
+
+# FAISS index (auto-generated)
+data/faiss_index/
+
+# Pytest cache
+.pytest_cache/
+.coverage
+
+# Streamlit cache
+.streamlit/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Eval reports (auto-generated — optional to commit)
+eval/reports/eval_report.json
+eval/reports/eval_report.md
