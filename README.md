@@ -3,8 +3,6 @@
 > Production-grade AI platform for intelligent ticket triage and
 > TAM account health analysis. Built for technical interview submission.
 
-[![Evaluation](https://github.com/YOUR_USERNAME/ai-support-system/actions/workflows/eval.yml/badge.svg)](https://github.com/YOUR_USERNAME/ai-support-system/actions/workflows/eval.yml)
-
 ---
 
 ## 📋 Table of Contents
